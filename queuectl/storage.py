@@ -79,8 +79,7 @@ class JobStorage:
             Job ID
         """
 
-        if 'id' not in job_data or 'command' not in job_data:
-            raise ValueError("Job data must include 'id' and 'command' fields")
+        self.validate_job_data(job_data)
         
         job_data.setdefault('state', 'pending')
         job_data.setdefault('attempts', 0)
@@ -132,10 +131,18 @@ class JobStorage:
             job_id: Job identifier
             updates: Dictionary of fields to update
         """
-        # TODO: Build UPDATE query from updates dict
-        # TODO: Set updated_at timestamp
-        # TODO: Execute update
-        pass
+        if not updates:
+            return
+        
+        updates['updated_at'] = datetime.now()
+        
+        set_clause = ", ".join([f"{key} = ?" for key in updates.keys()])
+        values = list(updates.values())
+        values.append(job_id)
+        
+        query = f"UPDATE jobs SET {set_clause} WHERE id = ?"
+        self.conn.execute(query, tuple(values))
+        self.conn.commit()
     
     def update_job_state(self, job_id: str, new_state: str, **kwargs):
         """Update job state and optionally other fields
@@ -145,19 +152,24 @@ class JobStorage:
             new_state: New state value
             **kwargs: Additional fields to update
         """
-        # TODO: Validate state is valid
-        # TODO: Update state and other fields
-        # TODO: Update timestamp
-        pass
+        # Validate state is valid
+        if new_state not in JOB_STATES:
+            raise ValueError(f"Invalid state: {new_state}. Must be one of {JOB_STATES}")
+        
+        # Build updates dictionary
+        updates = {'state': new_state}
+        updates.update(kwargs)
+        
+        self.update_job(job_id, updates)
     
     def delete_job(self, job_id: str):
-        """Delete a job (optional - may not be needed)
+        """Delete a job (If needed)
         
         Args:
             job_id: Job identifier
         """
-        # TODO: Delete job from database
-        pass
+        self.conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+        self.conn.commit()
     
     
     # Job queries    
@@ -172,22 +184,19 @@ class JobStorage:
         Returns:
             List of job dictionaries
         """
-        # TODO: Build SELECT query with optional WHERE clause
-        # TODO: Execute query
-        # TODO: Convert rows to list of dicts
-        pass
-    
-    def get_jobs_by_state(self, state: str) -> List[Dict[str, Any]]:
-        """Get all jobs with specific state
+        query = "SELECT * FROM jobs"
+        params = []
         
-        Args:
-            state: Job state to filter by
-            
-        Returns:
-            List of job dictionaries
-        """
-        # TODO: Query jobs WHERE state = ?
-        pass
+        if state:
+            query += " WHERE state = ?"
+            params.append(state)
+        
+        if limit:
+            query += " LIMIT ?"
+            params.append(limit)
+        
+        rows = self.conn.execute(query, tuple(params)).fetchall()
+        return [self.serialize_job(row) for row in rows]
     
     def get_pending_jobs(self) -> List[Dict[str, Any]]:
         """Get all pending jobs ready for processing
@@ -195,8 +204,10 @@ class JobStorage:
         Returns:
             List of pending job dictionaries
         """
-        # TODO: Get jobs with state='pending' and not locked
-        pass
+        rows = self.conn.execute(
+            "SELECT * FROM jobs WHERE state = 'pending' AND locked_by IS NULL"
+        ).fetchall()
+        return [self.serialize_job(row) for row in rows]
     
     def get_failed_jobs_ready_for_retry(self) -> List[Dict[str, Any]]:
         """Get failed jobs that are ready to retry (backoff expired)
@@ -204,8 +215,12 @@ class JobStorage:
         Returns:
             List of job dictionaries ready for retry
         """
-        # TODO: Query failed jobs WHERE next_retry_at <= current_time
-        pass
+        now = datetime.now().isoformat()
+        rows = self.conn.execute(
+            "SELECT * FROM jobs WHERE state = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= ?",
+            (now,)
+        ).fetchall()
+        return [self.serialize_job(row) for row in rows]
     
     
     # Job stats    
@@ -216,9 +231,16 @@ class JobStorage:
         Returns:
             Dictionary mapping state -> count
         """
-        # TODO: Query COUNT(*) GROUP BY state
-        # TODO: Return dict of counts
-        pass
+        rows = self.conn.execute(
+            "SELECT state, COUNT(*) as count FROM jobs GROUP BY state"
+        ).fetchall()
+        
+        counts = {state: 0 for state in JOB_STATES}
+        
+        for row in rows:
+            counts[row['state']] = row['count']
+        
+        return counts
     
     def get_total_jobs(self) -> int:
         """Get total number of jobs
@@ -226,8 +248,8 @@ class JobStorage:
         Returns:
             Total job count
         """
-        # TODO: Query COUNT(*) from jobs
-        pass
+        result = self.conn.execute("SELECT COUNT(*) as count FROM jobs").fetchone()
+        return result['count'] if result else 0
     
     
     # DLQ Operations    
@@ -238,8 +260,7 @@ class JobStorage:
         Returns:
             List of dead jobs
         """
-        # TODO: Get jobs with state='dead'
-        pass
+        return self.get_jobs('dead')
     
     def retry_dlq_job(self, job_id: str):
         """Move job from DLQ back to pending for retry
@@ -247,11 +268,15 @@ class JobStorage:
         Args:
             job_id: Job identifier
         """
-        # TODO: Reset state to 'pending'
-        # TODO: Reset attempts to 0
-        # TODO: Clear error_message
-        # TODO: Clear next_retry_at
-        pass
+        updates = {
+            'state': 'pending',
+            'attempts': 0,
+            'error_message': None,
+            'next_retry_at': None,
+            'locked_by': None,
+            'locked_at': None
+        }
+        self.update_job(job_id, updates)
     
     
     # job locking    
@@ -266,10 +291,18 @@ class JobStorage:
         Returns:
             True if lock acquired, False otherwise
         """
-        # TODO: Update job SET locked_by=?, locked_at=? WHERE id=? AND locked_by IS NULL
-        # TODO: Check if update was successful (rowcount)
-        # TODO: Return success boolean
-        pass
+        cursor = self.conn.execute(
+            """
+            UPDATE jobs 
+            SET locked_by = ?, locked_at = ?, state = 'processing', updated_at = ?
+            WHERE id = ? AND locked_by IS NULL AND state = 'pending'
+            """,
+            (worker_id, datetime.now(), datetime.now(), job_id)
+        )
+        self.conn.commit()
+        
+        # rowcount > 0 means lock acquired
+        return cursor.rowcount > 0
     
     def release_job(self, job_id: str):
         """Release lock on a job
@@ -277,8 +310,11 @@ class JobStorage:
         Args:
             job_id: Job identifier
         """
-        # TODO: Update job SET locked_by=NULL, locked_at=NULL WHERE id=?
-        pass
+        self.conn.execute(
+            "UPDATE jobs SET locked_by = NULL, locked_at = NULL, updated_at = ? WHERE id = ?",
+            (datetime.now(), job_id)
+        )
+        self.conn.commit()
     
     
     # Config Management    
@@ -314,9 +350,8 @@ class JobStorage:
         Returns:
             Dictionary of all config key-value pairs
         """
-        # TODO: Query all config rows
-        # TODO: Return as dictionary
-        pass
+        rows = self.conn.execute("SELECT key, value FROM config").fetchall()
+        return {row['key']: row['value'] for row in rows}
     
     
     # Helper methods    
@@ -337,3 +372,42 @@ class JobStorage:
         return dict(row)
     
 
+    
+    def validate_job_data(self, job_data: Dict[str, Any]):
+        """Validate job data before insertion
+        
+        Args:
+            job_data: Job dictionary to validate
+            
+        Raises:
+            ValueError: If validation fails
+        """
+        # Check required fields exist
+        if 'id' not in job_data:
+            raise ValueError("Job data must include 'id' field")
+        if 'command' not in job_data:
+            raise ValueError("Job data must include 'command' field")
+        
+        # Validate state is valid if provided
+        if 'state' in job_data and job_data['state'] not in JOB_STATES:
+            raise ValueError(f"Invalid state: {job_data['state']}. Must be one of {JOB_STATES}")
+        
+        # Validate data types
+        if not isinstance(job_data['id'], str):
+            raise ValueError("Job 'id' must be a string")
+        if not isinstance(job_data['command'], str):
+            raise ValueError("Job 'command' must be a string")
+    
+    def close(self):
+        """Close database connection"""
+        if self.conn:
+            self.conn.close()
+            self.conn = None
+    
+    def __enter__(self):
+        """Context manager entry"""
+        return self
+    
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        """Context manager exit"""
+        self.close()
