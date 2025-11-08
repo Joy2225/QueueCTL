@@ -1,7 +1,6 @@
 import sqlite3
-import json
-import os
-from datetime import datetime
+import warnings
+from datetime import datetime, timedelta
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 from pathlib import Path
@@ -81,26 +80,34 @@ class JobStorage:
 
         self.validate_job_data(job_data)
         
-        job_data.setdefault('state', 'pending')
-        job_data.setdefault('attempts', 0)
-        job_data.setdefault('max_retries', self.get_config('max-retries') if 'max_retries' not in job_data else job_data['max_retries'])
-        job_data.setdefault('created_at', datetime.now())
-        job_data.setdefault('updated_at', datetime.now())
+
+        state = 'pending'
+        attempts = 0
+        created_at = datetime.now()
+        updated_at = datetime.now()
+        
+        max_retries = job_data.get('max_retries', int(self.get_config('max-retries') or DEFAULT_MAX_RETRIES))
+        timeout = job_data.get('timeout', 20)
+        backoff_base = job_data.get('backoff_base', 2)
+        priority = job_data.get('priority', 5)
 
         cursor = self.conn.cursor()
         cursor.execute(
             """
-            INSERT INTO jobs (id, command, state, attempts, max_retries, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO jobs (id, command, state, attempts, max_retries, timeout, backoff_base, priority, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_data['id'],
                 job_data['command'],
-                job_data['state'],
-                job_data['attempts'],
-                job_data['max_retries'],
-                job_data['created_at'],
-                job_data['updated_at']
+                state,  
+                attempts,  
+                max_retries,
+                timeout,
+                backoff_base,
+                priority,
+                created_at,  
+                updated_at  
             )
         )
         self.conn.commit()
@@ -152,11 +159,10 @@ class JobStorage:
             new_state: New state value
             **kwargs: Additional fields to update
         """
-        # Validate state is valid
+        
         if new_state not in JOB_STATES:
             raise ValueError(f"Invalid state: {new_state}. Must be one of {JOB_STATES}")
         
-        # Build updates dictionary
         updates = {'state': new_state}
         updates.update(kwargs)
         
@@ -169,6 +175,12 @@ class JobStorage:
             job_id: Job identifier
         """
         self.conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+        self.conn.commit()
+    
+    def clear_all_jobs(self):
+        """Clear all jobs from the database
+        """
+        self.conn.execute("DELETE FROM jobs")
         self.conn.commit()
     
     
@@ -202,10 +214,14 @@ class JobStorage:
         """Get all pending jobs ready for processing
         
         Returns:
-            List of pending job dictionaries
+            List of pending job dictionaries ordered by priority and age
         """
         rows = self.conn.execute(
-            "SELECT * FROM jobs WHERE state = 'pending' AND locked_by IS NULL"
+            """
+            SELECT * FROM jobs 
+            WHERE state = 'pending' AND locked_by IS NULL 
+            ORDER BY priority DESC, created_at ASC
+            """
         ).fetchall()
         return [self.serialize_job(row) for row in rows]
     
@@ -221,6 +237,30 @@ class JobStorage:
             (now,)
         ).fetchall()
         return [self.serialize_job(row) for row in rows]
+    
+    def boost_priority_of_old_jobs(self, age_threshold_seconds: int = 300):
+        """Boost priority of pending jobs older than threshold to prevent starvation.
+        
+        This implements aging-based priority boost: jobs waiting longer get higher priority.
+        Called after each job completion to ensure fairness.
+        
+        Args:
+            age_threshold_seconds: Age in seconds after which to boost priority (default: 5 minutes)
+        """
+        threshold_time = (datetime.now() - timedelta(seconds=age_threshold_seconds)).isoformat()
+        
+        # Boost priority by 1 for jobs older than threshold (max priority is 10)
+        self.conn.execute(
+            """
+            UPDATE jobs 
+            SET priority = MIN(priority + 1, 10), updated_at = ?
+            WHERE state = 'pending' 
+              AND created_at < ? 
+              AND priority < 10
+            """,
+            (datetime.now(), threshold_time)
+        )
+        self.conn.commit()
     
     
     # Job stats    
@@ -281,28 +321,45 @@ class JobStorage:
     
     # job locking    
     
-    def acquire_job(self, job_id: str, worker_id: str) -> bool:
-        """Atomically lock a job for processing
+    def acquire_job(self, worker_id: str) -> Optional[Dict[str, Any]]:
+        """Atomically lock the highest priority pending job for processing.
+        
+        This implements non-preemptive priority scheduling:
+        - Jobs are selected by priority (DESC) then age (ASC)
+        - Once acquired, job runs to completion (non-preemptive)
+        - Age-based priority boost prevents starvation
         
         Args:
-            job_id: Job identifier
             worker_id: Worker identifier
             
         Returns:
-            True if lock acquired, False otherwise
+            Job dictionary if acquired, None if no jobs available
         """
+
+        pending_jobs = self.get_pending_jobs()
+        if not pending_jobs:
+            return None
+        
+
+        job = pending_jobs[0]
+        
+        # Atomic update - only succeeds if job is still pending and unlocked
         cursor = self.conn.execute(
             """
             UPDATE jobs 
             SET locked_by = ?, locked_at = ?, state = 'processing', updated_at = ?
             WHERE id = ? AND locked_by IS NULL AND state = 'pending'
             """,
-            (worker_id, datetime.now(), datetime.now(), job_id)
+            (worker_id, datetime.now(), datetime.now(), job['id'])
         )
         self.conn.commit()
         
-        # rowcount > 0 means lock acquired
-        return cursor.rowcount > 0
+        # If successfully acquired it, return the job
+        if cursor.rowcount > 0:
+            return self.get_job(job['id'])
+        
+        # Race condition - another worker got it, return None
+        return None
     
     def release_job(self, job_id: str):
         """Release lock on a job
@@ -382,21 +439,54 @@ class JobStorage:
         Raises:
             ValueError: If validation fails
         """
-        # Check required fields exist
+
         if 'id' not in job_data:
             raise ValueError("Job data must include 'id' field")
         if 'command' not in job_data:
             raise ValueError("Job data must include 'command' field")
         
-        # Validate state is valid if provided
-        if 'state' in job_data and job_data['state'] not in JOB_STATES:
-            raise ValueError(f"Invalid state: {job_data['state']}. Must be one of {JOB_STATES}")
+        # Warn about system-managed fields if user tries to set them
+        system_fields = ['state', 'attempts', 'created_at', 'updated_at', 'locked_by', 'locked_at', 
+                        'next_retry_at', 'error_message', 'output']
+        for field in system_fields:
+            if field in job_data:
+                warnings.warn(
+                    f"Field '{field}' is system-managed and will be ignored. "
+                    f"System will use its own value for this field.",
+                    UserWarning
+                )
         
-        # Validate data types
         if not isinstance(job_data['id'], str):
             raise ValueError("Job 'id' must be a string")
         if not isinstance(job_data['command'], str):
             raise ValueError("Job 'command' must be a string")
+        
+        if 'timeout' in job_data:
+            try:
+                timeout = int(job_data['timeout'])
+                if timeout <= 0:
+                    raise ValueError("Job 'timeout' must be a positive integer (seconds)")
+                job_data['timeout'] = timeout
+            except (ValueError, TypeError):
+                raise ValueError("Job 'timeout' must be a positive integer (seconds)")
+        
+        if 'backoff_base' in job_data:
+            try:
+                backoff_base = int(job_data['backoff_base'])
+                if backoff_base < 1:
+                    raise ValueError("Job 'backoff_base' must be at least 1")
+                job_data['backoff_base'] = backoff_base
+            except (ValueError, TypeError):
+                raise ValueError("Job 'backoff_base' must be a positive integer")
+        
+        if 'priority' in job_data:
+            try:
+                priority = int(job_data['priority'])
+                if priority < 1 or priority > 10:
+                    raise ValueError("Job 'priority' must be between 1-10 (higher = more important)")
+                job_data['priority'] = priority
+            except (ValueError, TypeError):
+                raise ValueError("Job 'priority' must be an integer between 1-10")
     
     def close(self):
         """Close database connection"""
